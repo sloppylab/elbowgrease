@@ -1,0 +1,10 @@
+# common
+.venv/
+.venv.*/
+__pycache__/
+*.pyc
+target/
+.DS_Store
+*.log
+secrets/
+.env
