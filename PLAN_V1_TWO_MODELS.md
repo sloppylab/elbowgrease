@@ -96,3 +96,13 @@ Then: arena (60M) → finalists (150M) → dense main run → MoE main run → S
    60M, then 2 finalists at 150M: ~7 GPU-days ≈ 2 weeks. Full arena (~21 GPU-days) can follow v1.
 3. **Weights: GitHub Release assets** of the open sloppylab repo (safetensors; MoE split into < 2 GiB shards; no Git LFS).
 4. **Code share: general model, ~12% code** (SmolLM3-like), comparable with the baselines; code-first = later continued training.
+
+## 10. Fast plan (adopted 2026-11-30, owner: "is it possible to make it faster?")
+| Change | Effect |
+|---|---|
+| Arena reuses DataDecide's published baselines (25 recipes × sizes × seeds); we train only ours, the Dolma 3 sample, the SmolLM3 sample: 3 recipes × 2 seeds × 60M (~6B tokens) | arena ~2.3 GPU-days |
+| No 150M arena finalists; decide at 60M + DataDecide's measured 60M/150M→1B transfer | −5 GPU-days |
+| Main runs **10B tokens** each (judged per FLOP vs the frontier; 150M × 10B = 3× Chinchilla) | dense ~1.6, MoE ~2.8 GPU-days |
+| FP8 (torchao, Ada) measured in P1 on the 10M/30M runs; adopt only if loss matches bf16 within noise | ~1.3–1.4× |
+Calendar at 08:00–22:00: arena ~4 days, dense ~3 days, MoE ~5 days ≈ **12 days** (≈ 8–9 with FP8; ≈ 5–6 with nights too).
+Sections 1 and 5 numbers (25B tokens, full arena) are superseded by this table; B1–B5 unchanged.
