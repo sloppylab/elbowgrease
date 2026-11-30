@@ -8,3 +8,8 @@ target/
 *.log
 secrets/
 .env
+data
+ckpt
+.venv
+runs/
+.store

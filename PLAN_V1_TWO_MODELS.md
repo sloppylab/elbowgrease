@@ -89,8 +89,10 @@ Then: arena (60M) → finalists (150M) → dense main run → MoE main run → S
 - Teacher/synthetic data from open-weights-only models (e.g. Qwen) would weaken the fully-open claim: v1 uses no synthetic
   pretraining data; SFT only from open sets.
 
-## 9. Owner decisions
-1. GPU windows on ryzen (nights?) and when to start the arena.
-2. Arena size: full (~3 weeks GPU) or trimmed (~1 week).
-3. Code share: general model (default ~12% code like SmolLM3) or code-first.
-4. Publishing: HF Hub *hosting* is excluded by LLM_PLAN §0.1; where do weights live (GitHub releases / own server)?
+## 9. Decisions (2026-11-30)
+1. **GPU window: 08:00–22:00** on ryzen (~14 GPU-h/day). Runs checkpoint and pause at 22:00, resume at 08:00 (scheduler +
+   resume test in P1/P10). Calendar: dense ~7 days, MoE ~10–14 days.
+2. **Arena: trimmed** — ~5 data recipes (ours, Dolma 3 sample, SmolLM3 sample, DCLM-baseline, FineWeb-Edu) × 2 seeds at
+   60M, then 2 finalists at 150M: ~7 GPU-days ≈ 2 weeks. Full arena (~21 GPU-days) can follow v1.
+3. **Weights: GitHub Release assets** of the open sloppylab repo (safetensors; MoE split into < 2 GiB shards; no Git LFS).
+4. **Code share: general model, ~12% code** (SmolLM3-like), comparable with the baselines; code-first = later continued training.
