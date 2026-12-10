@@ -5,6 +5,14 @@
   ckpt.py stats    PATH                42-50: distributions, outliers, spectra, alpha, depth norms, sparsity, heads, experts, embeddings
   ckpt.py lineage  A B                 37-41: cosine/distance per tensor, low-rank delta, merge/upcycle/pruning hints
   ckpt.py compress PATH                51-54: quantization error, low-rank savings, entropy, removal candidates
+  ckpt.py static   PATH                79-86 (scripts/ckpt_static.py): sections fake_precision, init_fossil, script_trained, frequency_recovery,
+                                       position_embeddings, rope_bands, neuron_to_vocab, static_routing
+                                       [--tokenizer tokenizer.json (default: next to the weights)] [--all-layers] [--rope-layout auto|interleaved|half]
+                                       [--sections a,b] to run a subset
+  `lineage A B` additionally writes (75-78, 87): delta_class {delta_kind, abliteration{abliteration_score, abliterated}, model_edit{edited_layers,
+  edit_rank, model_edit}, requant{requant_score, bits, requantised}, frozen{frozen_components, frozen_layers, trained_components, frozen_param_share,
+  recipe_guess}} and invariant_fingerprint {invariant_spectrum_corr_mean, vocab_gram_corr, hidden_lineage}
+  [--shared-vocab N] [--invariant-max-matrices M] [--no-invariants]
 
 PATH: a .safetensors file, a dir of them, or an elbowgrease ckpt.pt (train.py save()).
 Tensors are loaded one at a time (safetensors safe_open / torch.load mmap). JSON to stdout or --out
@@ -687,6 +695,7 @@ def cmd_lineage(SA, SB, A):
     A_names = {norm_name(k): k for k in SA.names()}; B_names = {norm_name(k): k for k in SB.names()}
     common = sorted(set(A_names) & set(B_names))
     tens = {}; mism = []; dot = na = nb = 0.0; dist_sq = 0.0; cos_list = []; lora = []
+    st = _static(); obs = st.DeltaObserver(st.hidden_dim(SB), A.max_dim)
     for i, nk in enumerate(common):
         ka, kb = A_names[nk], B_names[nk]; sa, sb = SA.info(ka)[0], SB.info(kb)[0]
         ta, tb = SA.get(ka), SB.get(kb)
@@ -696,6 +705,7 @@ def cmd_lineage(SA, SB, A):
         if sa != sb:
             rec["overlap_only"] = True; mism.append(dict(tensor=nk, shape_a=sa, shape_b=sb))
         else:
+            obs.observe(nk, comp, layer, ta, tb, ps)
             if ps["cos"] is not None and not ps["identical"] and ta.dim() == 2 and ta.numel() >= 1024:
                 try:
                     lr = delta_lowrank(ta, tb, A.max_dim)
@@ -753,14 +763,21 @@ def cmd_lineage(SA, SB, A):
     if up: hints.append(f"upcycling: routed experts initialised from a dense MLP (mean cos {up['mean_cos']}, mean rel drift {up['mean_rel_dist']})" + (" [A is MoE, B dense: reversed]" if up.get("swapped") else ""))
     hA = SA.heads(); hB = SB.heads()
     if hA.get("n_head") and hB.get("n_head") and hA["n_head"] != hB["n_head"]: hints.append(f"head count differs ({hA['n_head']} vs {hB['n_head']}): head pruning / architecture change")
+    dclass = obs.finish(tens, med, frac_ident)
+    inv = None
+    if not getattr(A, "no_invariants", False):
+        try: inv = st.invariant_fingerprint(SA, SB, A_names, B_names, common, A.max_dim, getattr(A, "invariant_max_matrices", 96), getattr(A, "shared_vocab", None), med)
+        except Exception as e: inv = dict(error=f"{type(e).__name__}: {str(e)[:120]}")
+    if inv and inv.get("hidden_lineage"): hints.append("hidden lineage: weight cosines say unrelated, but permutation/rotation-invariant fingerprints match (obfuscated copy?)")
     res = dict(schema=SCHEMA, cmd="lineage", model_a=SA.name, model_b=SB.name, path_a=SA.path, path_b=SB.path,
                summary=dict(verdict=verdict, global_cos=r(glob_cos, 8) if glob_cos is not None else None, global_rel_dist=r(glob_rel), median_tensor_cos=r(med, 8) if med is not None else None,
                             frac_identical=r(frac_ident), n_common=len(common), n_only_a=len(only_a), n_only_b=len(only_b), n_shape_mismatch=len(mism), rel_dist_cv=r(cv), n_lora_like=len(lora), hints=hints),
-               per_layer_rel_dist=layer_dist, layer_map=lm_out, upcycle=up, only_a=only_a[:200], only_b=only_b[:200], shape_mismatch=mism, tensors=tens, elapsed_s=r(time.time() - t0, 3))
+               per_layer_rel_dist=layer_dist, delta_class=dclass, invariant_fingerprint=inv, layer_map=lm_out, upcycle=up, only_a=only_a[:200], only_b=only_b[:200], shape_mismatch=mism, tensors=tens, elapsed_s=r(time.time() - t0, 3))
     print(f"lineage {SA.name}  vs  {SB.name}  ({time.time()-t0:.0f}s)", file=sys.stderr)
     print(f"  verdict: {verdict}", file=sys.stderr)
     print(f"  tensors: {len(common)} common, {len(only_a)} only A, {len(only_b)} only B, {len(mism)} shape mismatch; median cos {res['summary']['median_tensor_cos']}, global cos {res['summary']['global_cos']}, global rel dist {res['summary']['global_rel_dist']}, identical {res['summary']['frac_identical']}", file=sys.stderr)
     for h in hints: print(f"  hint: {h}", file=sys.stderr)
+    print(f"  delta_kind: {dclass['delta_kind']} ({dclass['frozen']['recipe_guess']}); invariants: {inv}", file=sys.stderr)
     if cos_list:
         print("  most similar: " + ", ".join(f"{k}({c:.3f})" for c, k, *_ in sorted(cos_list, reverse=True)[:3]) + " | least similar: " + ", ".join(f"{k}({c:.3f})" for c, k, *_ in sorted(cos_list)[:3]), file=sys.stderr)
     return res
@@ -796,6 +813,16 @@ def upcycle(SD, SM, A, swapped=False):
     return dict(n_expert_tensors=len(recs), mean_cos=r(mc), mean_rel_dist=r(md), per_layer_mean_cos={l: r(sum(v) / len(v)) for l, v in sorted(byl.items(), key=lambda kv: int(kv[0]))}, swapped=swapped)
 
 
+# ---------------------------------------------------------------- items 75-87 live in ckpt_static.py
+def _static():
+    import types
+    d = os.path.dirname(os.path.abspath(__file__))
+    if d not in sys.path: sys.path.insert(0, d)
+    import ckpt_static
+    ckpt_static.bind(sys.modules.get(__name__) or types.SimpleNamespace(**globals()))
+    return ckpt_static
+
+
 # ---------------------------------------------------------------- main
 def write_out(res, out, name, cmd):
     s = json.dumps(res, sort_keys=True, indent=1, allow_nan=False)
@@ -810,8 +837,13 @@ def write_out(res, out, name, cmd):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for c in ("inspect", "stats", "compress"): sub.add_parser(c).add_argument("path")
+    for c in ("inspect", "stats", "compress", "static"): sub.add_parser(c).add_argument("path")
     lp = sub.add_parser("lineage"); lp.add_argument("a"); lp.add_argument("b")
+    lp.add_argument("--shared-vocab", type=int, default=None, help="use the first N token ids when vocab sizes differ (vocab-Gram fingerprint)")
+    lp.add_argument("--invariant-max-matrices", type=int, default=96, help="cap on matrices in the invariant spectrum comparison")
+    lp.add_argument("--no-invariants", action="store_true", help="skip the permutation/rotation-invariant fingerprint")
+    sp = sub.choices["static"]; sp.add_argument("--tokenizer", help="tokenizer.json (default: next to the weights)"); sp.add_argument("--all-layers", action="store_true")
+    sp.add_argument("--rope-layout", choices=["auto", "interleaved", "half"], default="auto"); sp.add_argument("--sections", help="comma list of sections to run")
     for c, p in sub.choices.items():
         p.add_argument("--out", help="output file, or dir / path ending in / for <model>.<cmd>.json")
         p.add_argument("--max-dim", type=int, default=1024, help="SVD sampling cap per side (default 1024)")
@@ -823,7 +855,7 @@ def main(argv=None):
     if A.cmd == "lineage":
         SA, SB = Source(A.a), Source(A.b); res = cmd_lineage(SA, SB, A); name = f"{SA.name}__vs__{SB.name}".replace("/", "_")
     else:
-        S = Source(A.path); res = dict(inspect=cmd_inspect, stats=cmd_stats, compress=cmd_compress)[A.cmd](S, A); name = S.name.replace("/", "_")
+        S = Source(A.path); res = dict(inspect=cmd_inspect, stats=cmd_stats, compress=cmd_compress, static=lambda S, A: _static().cmd_static(S, A))[A.cmd](S, A); name = S.name.replace("/", "_")
     write_out(res, A.out, name, A.cmd)
 
 
